@@ -1,0 +1,86 @@
+name: Nightly Triage
+
+# Runs after every scheduled Nightly Build. GitHub sometimes cannot hand a job to a hosted
+# macOS runner ("The job was not acquired by Runner of type hosted"); the job then ends as
+# cancelled without running a single step. Those runs are retried automatically. Any other
+# failure, or one that survives the retries, opens a single "Nightly Build Failed" issue.
+#
+# workflow_run only fires for the copy of this file on the default branch.
+
+on:
+  workflow_run:
+    workflows: [ "Nightly Build" ]
+    types: [ completed ]
+
+permissions:
+  actions: write
+  contents: read
+  issues: write
+
+jobs:
+  triage:
+    name: Retry or Report
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.conclusion == 'failure'
+    steps:
+      - name: Retry infrastructure cancellations or open an issue
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const MAX_ATTEMPTS = 3;
+            const { owner, repo } = context.repo;
+            const run = context.payload.workflow_run;
+
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100
+            });
+
+            const failed = jobs.filter(job => job.conclusion === 'failure' && job.name !== 'Nightly Success');
+            const cancelled = jobs.filter(job => job.conclusion === 'cancelled');
+            const neverStarted = cancelled.filter(job => (job.steps ?? []).length === 0);
+
+            core.info(`Attempt ${run.run_attempt}: ${failed.length} failed, ${cancelled.length} cancelled, ` +
+              `${neverStarted.length} never got a runner.`);
+
+            const onlyInfrastructure = failed.length === 0 && cancelled.length > 0 &&
+              neverStarted.length === cancelled.length;
+
+            if (onlyInfrastructure && run.run_attempt < MAX_ATTEMPTS) {
+              core.notice(`Re-running ${neverStarted.map(job => job.name).join(', ')} ` +
+                `(attempt ${run.run_attempt + 1} of ${MAX_ATTEMPTS}).`);
+              await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
+              return;
+            }
+
+            const title = 'Nightly Build Failed';
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 100
+            });
+            if (open.some(issue => !issue.pull_request && issue.title === title)) {
+              core.info('An open nightly failure issue already exists. Skipping creation.');
+              return;
+            }
+
+            const broken = [...failed, ...cancelled].map(job => `- ${job.name} (${job.conclusion})`);
+            const body = [
+              '## Nightly Build Failure',
+              '',
+              'Scheduled nightly build failed.',
+              '',
+              `- Run: ${run.html_url}`,
+              `- Attempt: ${run.run_attempt}`,
+              `- Date: ${run.created_at.split('T')[0]}`,
+              '',
+              'Jobs:',
+              ...broken,
+              '',
+              'Next:',
+              '1) Check logs',
+              '2) Fix root cause',
+              '3) Close this issue'
+            ].join('\n');
+
+            await github.rest.issues.create({ owner, repo, title, body });

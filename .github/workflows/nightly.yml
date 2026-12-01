@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: nightly-${{ github.workflow }}
@@ -16,22 +15,25 @@ concurrency:
 jobs:
   lint:
     name: SwiftLint
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Install SwiftLint (if missing)
-        run: command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
-
       - name: Run SwiftLint
         run: |
-          swiftlint version
-          swiftlint lint --strict --reporter github-actions-logging
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            ghcr.io/realm/swiftlint:0.65.1 \
+            swiftlint lint --strict --reporter github-actions-logging
 
   spm-build-test:
     name: SPM Build & Test (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -73,17 +75,9 @@ jobs:
           swift test --parallel --enable-code-coverage
 
   platform-build:
-    name: Build (${{ matrix.platform.name }})
+    name: Build (all platforms)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - { name: iOS Simulator, destination: "generic/platform=iOS Simulator" }
-          - { name: macOS, destination: "generic/platform=macOS" }
-          - { name: tvOS Simulator, destination: "generic/platform=tvOS Simulator" }
-          - { name: watchOS Simulator, destination: "generic/platform=watchOS Simulator" }
-          - { name: visionOS Simulator, destination: "generic/platform=visionOS Simulator" }
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -96,25 +90,31 @@ jobs:
 
       - name: Build library
         run: |
-          set -euo pipefail
-          xcodebuild build \
-            -scheme PinGuard \
-            -destination "${{ matrix.platform.destination }}" \
-            -configuration Release \
-            CODE_SIGNING_ALLOWED=NO
+          set -uo pipefail
+          FAILED=()
+          for PLATFORM in "iOS Simulator" "macOS" "tvOS Simulator" "watchOS Simulator" "visionOS Simulator"; do
+            echo "::group::Build for $PLATFORM"
+            if ! xcodebuild build \
+              -scheme PinGuard \
+              -destination "generic/platform=$PLATFORM" \
+              -configuration Release \
+              CODE_SIGNING_ALLOWED=NO; then
+              FAILED+=("$PLATFORM")
+            fi
+            echo "::endgroup::"
+          done
+
+          if [ "${#FAILED[@]}" -ne 0 ]; then
+            for PLATFORM in "${FAILED[@]}"; do
+              echo "::error::Build failed for $PLATFORM"
+            done
+            exit 1
+          fi
 
   example-app-build:
-    name: Example App (${{ matrix.device.name }})
+    name: Example App (iOS Simulators)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # `pattern` is a regex matched against simulator names; the newest iOS runtime
-        # and then the newest device wins, so Xcode updates do not break this job.
-        device:
-          - { name: iPhone, pattern: '^iPhone [0-9]+$' }
-          - { name: iPhone Pro, pattern: '^iPhone [0-9]+ Pro$' }
-          - { name: iPad Pro 13-inch, pattern: '^iPad Pro 13-inch' }
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -125,35 +125,15 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcodebuild -version
 
-      - name: Sanitize device name for cache key
-        id: dest
-        run: |
-          set -euo pipefail
-          raw='${{ matrix.device.name }}'
-          safe="$(echo "$raw" | tr -cd 'A-Za-z0-9')"
-          echo "safe=$safe" >> "$GITHUB_OUTPUT"
-
       - name: Cache Example build artifacts
         uses: actions/cache@v6.1.0
         with:
           path: |
             Example/.build
             Example/.derivedData
-          key: ${{ runner.os }}-example-nightly-${{ steps.dest.outputs.safe }}-${{ hashFiles('Package.swift', '**/Package.resolved') }}
+          key: ${{ runner.os }}-example-nightly-${{ hashFiles('Package.swift', '**/Package.resolved') }}
           restore-keys: |
-            ${{ runner.os }}-example-nightly-${{ steps.dest.outputs.safe }}-
             ${{ runner.os }}-example-nightly-
-
-      - name: Resolve simulator UDID
-        id: sim
-        run: |
-          set -euo pipefail
-          UDID="$(python3 .github/scripts/pick-simulator.py '${{ matrix.device.pattern }}')" || {
-            echo "::error::No available iOS simulator matches '${{ matrix.device.pattern }}'"
-            xcrun simctl list devices available
-            exit 1
-          }
-          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
 
       - name: Resolve packages (Example)
         working-directory: Example
@@ -168,31 +148,55 @@ jobs:
       - name: Build (Example)
         working-directory: Example
         run: |
-          set -euo pipefail
-          xcodebuild build \
-            -project Example.xcodeproj \
-            -scheme Example \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -configuration Debug \
-            -clonedSourcePackagesDirPath .build \
-            -derivedDataPath .derivedData \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            ONLY_ACTIVE_ARCH=NO \
-            | tee build.log
+          set -uo pipefail
+          # Each pattern is a regex matched against simulator names; the newest iOS runtime
+          # and then the newest device wins, so Xcode updates do not break this job.
+          PATTERNS=('^iPhone [0-9]+$' '^iPhone [0-9]+ Pro$' '^iPad Pro 13-inch')
+          FAILED=()
+          : > build.log
+
+          for PATTERN in "${PATTERNS[@]}"; do
+            echo "::group::Build for '$PATTERN'"
+            if ! UDID="$(python3 ../.github/scripts/pick-simulator.py "$PATTERN")"; then
+              echo "::error::No available iOS simulator matches '$PATTERN'"
+              xcrun simctl list devices available
+              FAILED+=("$PATTERN")
+              echo "::endgroup::"
+              continue
+            fi
+
+            if ! xcodebuild build \
+              -project Example.xcodeproj \
+              -scheme Example \
+              -destination "platform=iOS Simulator,id=$UDID" \
+              -configuration Debug \
+              -clonedSourcePackagesDirPath .build \
+              -derivedDataPath .derivedData \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              ONLY_ACTIVE_ARCH=NO \
+              2>&1 | tee -a build.log; then
+              echo "::error::Example build failed for '$PATTERN'"
+              FAILED+=("$PATTERN")
+            fi
+            echo "::endgroup::"
+          done
+
+          [ "${#FAILED[@]}" -eq 0 ]
 
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: nightly-example-logs-${{ steps.dest.outputs.safe }}
+          name: nightly-example-logs
           path: Example/build.log
           if-no-files-found: ignore
 
   validate-distribution:
     name: Validate Distribution
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -226,7 +230,8 @@ jobs:
 
   extended-validation:
     name: Extended Validation
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -234,7 +239,11 @@ jobs:
       - name: Show dependencies
         run: |
           set -euo pipefail
-          swift package show-dependencies
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            swift:6.2 \
+            swift package show-dependencies
 
       - name: Code statistics (best-effort)
         run: |
@@ -254,6 +263,7 @@ jobs:
   docs-build:
     name: Build Documentation
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -274,51 +284,6 @@ jobs:
             OTHER_DOCC_FLAGS="--warnings-as-errors" \
             CODE_SIGNING_ALLOWED=NO
 
-  notify-on-failure:
-    name: Notify on Failure (scheduled only)
-    runs-on: ubuntu-latest
-    needs:
-      - lint
-      - spm-build-test
-      - platform-build
-      - example-app-build
-      - validate-distribution
-      - extended-validation
-      - docs-build
-    if: failure() && github.event_name == 'schedule'
-    steps:
-      - name: Create issue if none open
-        uses: actions/github-script@v9.0.0
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const title = 'Nightly Build Failed';
-            const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${context.runId}`;
-
-            const open = await github.paginate(github.rest.issues.listForRepo, {
-              owner, repo, state: 'open', per_page: 100
-            });
-            if (open.some(issue => !issue.pull_request && issue.title === title)) {
-              core.info('An open nightly failure issue already exists. Skipping creation.');
-              return;
-            }
-
-            const body = [
-              '## Nightly Build Failure',
-              '',
-              'Scheduled nightly build failed.',
-              '',
-              `- Run: ${runUrl}`,
-              `- Date: ${new Date().toISOString().split('T')[0]}`,
-              '',
-              'Next:',
-              '1) Check logs',
-              '2) Fix root cause',
-              '3) Close this issue'
-            ].join('\n');
-
-            await github.rest.issues.create({ owner, repo, title, body });
-
   nightly-success:
     name: Nightly Success
     runs-on: ubuntu-latest
@@ -333,15 +298,16 @@ jobs:
     if: always()
     steps:
       - name: Ensure all jobs succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          if [ "${{ needs.lint.result }}" != "success" ] || \
-             [ "${{ needs.spm-build-test.result }}" != "success" ] || \
-             [ "${{ needs.platform-build.result }}" != "success" ] || \
-             [ "${{ needs.example-app-build.result }}" != "success" ] || \
-             [ "${{ needs.validate-distribution.result }}" != "success" ] || \
-             [ "${{ needs.extended-validation.result }}" != "success" ] || \
-             [ "${{ needs.docs-build.result }}" != "success" ]; then
-            echo "Nightly failed"
+          set -euo pipefail
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          FAILED="$(echo "$RESULTS" | jq -r 'to_entries[] | select(.value.result != "success") | .key')"
+          if [ -n "$FAILED" ]; then
+            for JOB in $FAILED; do
+              echo "::error::Job '$JOB' did not succeed"
+            done
             exit 1
           fi
           echo "Nightly passed"

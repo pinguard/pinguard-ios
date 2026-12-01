@@ -16,22 +16,25 @@ concurrency:
 jobs:
   lint:
     name: SwiftLint
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
-      - name: Install SwiftLint (if missing)
-        run: command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
-
       - name: Run SwiftLint
         run: |
-          swiftlint version
-          swiftlint lint --strict --reporter github-actions-logging
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            ghcr.io/realm/swiftlint:0.65.1 \
+            swiftlint lint --strict --reporter github-actions-logging
 
   spm-build-test:
     name: SPM Build & Test (macOS)
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -93,6 +96,7 @@ jobs:
   platform-build:
     name: Build (${{ matrix.platform.name }})
     runs-on: macos-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +126,7 @@ jobs:
   example-app-build:
     name: Example App (iOS Simulator)
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -175,6 +180,7 @@ jobs:
   validate-distribution:
     name: Validate SPM Distribution
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -250,6 +256,7 @@ jobs:
   docs-build:
     name: Build Documentation
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
